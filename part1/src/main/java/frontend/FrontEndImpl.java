@@ -34,10 +34,10 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             int newItemId = auction.newAuction(req.getUserId(), saleItem);
 
             // Build and return a NewAuctionReply with the created itemId.
-            NewAuctionReply.Builder reply = NewAuctionReply.newBuilder();
-            reply.setItemId(itemId);
+            NewAuctionReply.Builder replyBuilder = NewAuctionReply.newBuilder();
+            replyBuilder.setItemId(newItemId);
             
-            resp.onNext(reply);
+            resp.onNext(replyBuilder.build());
             resp.onCompleted();
         }
 
@@ -108,24 +108,18 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             // Call auction.getSpec(itemId) on the RMI server.
             server.AuctionItem rmiItem = auction.getSpec(req.getItemId());
 
-            // If null, return an empty Item message.
+            // If not null, fill the builder
             Item.Builder itemBuilder = Item.newBuilder();
             if (rmiItem != null) {
-                Item emptyItem = builder.build();
-                resp.onNext(emptyItem);
-                resp.onCompleted();
-                return;
+                itemBuilder.setItemId(rmiItem.itemID);
+                itemBuilder.setName(rmiItem.name);
+                itemBuilder.setDescription(rmiItem.description);
+                itemBuilder.setReservePrice(rmiItem.reservePrice);
+                itemBuilder.setHighestBid(rmiItem.highestBid);
             }
 
-            // Otherwise, map fields to a gRPC Item and return it.
-            builder.setItemId(rmiItem.itemID);
-            builder.setName(rmiItem.name);
-            builder.setDescription(rmiItem.description);
-            builder.setReservePrice(rmiItem.reservePrice);
-            builder.setHighestBid(rmiItem.highestBid);
-
-            Item fullItem = builder.build();
-            resp.onNext(fullItem);
+            // Return the item
+            resp.onNext(itemBuilder.build());
             resp.onCompleted();
 
         } 

@@ -130,7 +130,6 @@ public class AuctionImpl extends UnicastRemoteObject implements Auction {
     @Override
     public synchronized AuctionResult closeAuction(int userID, int itemID) {
         // TODO:
-        
         // - Look up item; if missing, return null.
         if (activeItems.containsKey(itemID) == false) {
         return null;
@@ -146,13 +145,10 @@ public class AuctionImpl extends UnicastRemoteObject implements Auction {
 
         itemOwners.remove(itemID); // find winner
 
-        highestBidders.remove(itemID); // remove winner info
+        Integer topBidder = highestBidders.remove(itemID); // remove winner info
 
-        // if no one bid, winner defaults to 0
-        int winnerID = 0;
-        if (highestBidders.get(itemID) != null) {
-            winnerID = winner;
-        }
+        // if no one bid, winner defaults to 0 (otherwise use ID)
+        int winnerID = (topBidder == null) ? 0 : topBidder;
 
         // - Return AuctionResult(itemID, winningUser=userID, price=highestBid).
         AuctionResult result = new AuctionResult(itemID, winnerID, item.highestBid);
