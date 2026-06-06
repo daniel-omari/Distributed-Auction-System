@@ -1,0 +1,18 @@
+# Maven build output
+target/
+*.class
+*.jar
+
+# Generated protobuf / gRPC sources (regenerated from the .proto by the build)
+generated-sources/
+
+# Runtime process tracking
+.pids/
+*.pid
+
+# OS and editor files
+.DS_Store
+*.swp
+.idea/
+*.iml
+.vscode/
