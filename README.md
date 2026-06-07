@@ -7,9 +7,7 @@ system that keeps running when individual servers crash.
 The project combines two distributed-systems technologies that are often taught
 separately: **Java RMI** for object-oriented remote calls between server components,
 and **gRPC / Protocol Buffers** for the language-neutral interface that clients talk to.
-
-> Originally built for the SCC.331 (Distributed Systems) module at Lancaster University.
-> This repository is a cleaned-up version of that coursework.
+Built for the Distributed Systems module (SCC.331) at Lancaster University.
 
 ## The two implementations
 
@@ -76,22 +74,22 @@ committed log before serving traffic.
 
 ```
 .
-├── single-server-auction/   # Stage 1: single RMI server behind a gRPC front-end
-│   ├── proto/               # gRPC service + message definitions
-│   ├── src/main/java/
-│   │   ├── client/          # sample gRPC client / smoke test
-│   │   ├── frontend/        # gRPC service that adapts to RMI
-│   │   └── server/          # the auction logic (RMI remote object)
-│   ├── server.sh            # build and launch everything
-│   └── Makefile             # `make clean` to stop processes and tidy up
-│
-└── replicated-auction/      # Stage 2: fault-tolerant, replicated version
-    ├── proto/
-    └── src/main/java/
-        ├── client/          # sample gRPC client / smoke test
-        ├── common/          # operation, result, and log-entry types shared by replicas
-        ├── frontend/        # gRPC front-end + RMI admin + leader election
-        └── replica/         # the replica: state machine + replication protocol
+|-- single-server-auction/    # Stage 1: single RMI server behind a gRPC front-end
+|   |-- proto/                # gRPC service + message definitions
+|   |-- src/main/java/
+|   |   |-- client/           # sample gRPC client / smoke test
+|   |   |-- frontend/         # gRPC service that adapts to RMI
+|   |   `-- server/           # the auction logic (RMI remote object)
+|   |-- server.sh             # build and launch everything
+|   `-- Makefile              # `make clean` to stop processes and tidy up
+|
+`-- replicated-auction/       # Stage 2: fault-tolerant, replicated version
+    |-- proto/
+    `-- src/main/java/
+        |-- client/           # sample gRPC client / smoke test
+        |-- common/           # operation, result, and log-entry types shared by replicas
+        |-- frontend/         # gRPC front-end + RMI admin + leader election
+        `-- replica/          # the replica: state machine + replication protocol
 ```
 
 ## Running it
