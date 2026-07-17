@@ -19,12 +19,22 @@ survive failure" easy to follow.
 |---------|------------|-----------|
 | [`single-server-auction/`](single-server-auction/) | One authoritative auction server behind a gRPC front-end. | RMI remote objects, a gRPC/RMI adapter, thread-safe shared state. |
 | [`replicated-auction/`](replicated-auction/) | The same auction, replicated across several servers for fault tolerance. | Active replication, a sequencer for total ordering, a replicated log, leader election, and state recovery. |
+| [`rest-gateway/`](rest-gateway/) | A Spring Boot JSON/HTTP API in front of the cluster, added later as a personal extension. | REST design, request validation, problem-detail errors, a JPA audit log, OpenAPI docs, tests. |
 
 ## Architecture
 
 In both versions the **front-end** is the only component clients ever see. It exposes a
 gRPC API and hides everything behind it. Clients are therefore identical across the two
-versions - only what sits behind the front-end changes.
+versions - only what sits behind the front-end changes. The optional **REST gateway**
+sits in front of that same gRPC API and translates it into JSON/HTTP for clients that
+don't speak gRPC:
+
+```mermaid
+flowchart LR
+    Browser -- "JSON / HTTP" --> Gateway[REST Gateway<br/>Spring Boot]
+    Gateway -- gRPC --> FrontEnd
+    FrontEnd -- RMI --> Cluster[(Replicated cluster)]
+```
 
 ### Single-server
 
@@ -98,6 +108,7 @@ Each project has its own README with prerequisites and step-by-step instructions
 
 - [single-server-auction/README.md](single-server-auction/README.md)
 - [replicated-auction/README.md](replicated-auction/README.md)
+- [rest-gateway/README.md](rest-gateway/README.md)
 
 The short version, from either project directory:
 
