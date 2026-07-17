@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build single-server auction
+        run: mvn -B package -f single-server-auction/pom.xml
+
+      - name: Build replicated auction
+        run: mvn -B package -f replicated-auction/pom.xml
+
+      - name: Build and test REST gateway
+        run: mvn -B verify -f rest-gateway/pom.xml

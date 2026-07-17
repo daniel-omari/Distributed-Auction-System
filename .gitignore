@@ -6,6 +6,9 @@ target/
 # Generated protobuf / gRPC sources (regenerated from the .proto by the build)
 generated-sources/
 
+# Gateway audit database (H2 files)
+data/
+
 # Runtime process tracking
 .pids/
 *.pid
