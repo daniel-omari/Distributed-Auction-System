@@ -181,7 +181,12 @@ public class ReplicaImpl extends UnicastRemoteObject implements ReplicatedAuctio
             return result;
         }
 
-        // Couldn't reach a majority - the operation is not durable, so reject it.
+        // Couldn't reach a majority - the operation is not durable, so reject it and give
+        // its sequence number back. Leaving the uncommitted entry in place would burn the
+        // slot: the next operation would commit at seqNo + 1 and every follower would stall
+        // at the gap. Followers that did see this proposal overwrite it on the next propose.
+        log.remove(seqNo);
+        lastSeqAssigned = seqNo - 1;
         return OperationResult.fail("Quorum not reached");
     }
 
