@@ -45,6 +45,32 @@ sequencer's local state.
   so it never serves stale data. The same mechanism lets a lagging replica fill gaps during
   `commitUpTo`.
 
+### Tests
+
+`mvn package` runs a small JUnit suite (`src/test/java/replica/ReplicationTest.java`) that
+starts real replicas in one JVM against a local RMI registry and takes them "down" by
+unbinding their names. It covers the normal path, a write with one replica down, a
+follower refusing client operations, and two failure cases around a lost quorum.
+
+Those last two exist because of a bug the tests were written to pin down. When a write was
+refused for lack of a majority, the sequencer used to keep the sequence number it had
+handed out. The next successful write then committed one slot later, every follower
+stopped at the gap, and a later election could promote a stale replica. The sequencer now
+gives the number back, and a follower that saw the refused proposal overwrites it.
+
+### What it doesn't handle
+
+This is a coursework-sized protocol, not Raft or Paxos, and it's worth being clear about
+where it stops:
+
+- **Retries can repeat an operation.** If the sequencer commits a write and crashes before
+  replying, the front-end retries on the new leader and the write is applied again.
+  Requests carry no ID to de-duplicate on.
+- **No terms or epochs.** The front-end is the only thing that appoints leaders, so it is
+  itself a single point of failure, and two front-ends would not be safe.
+- **Fixed membership, in-memory state.** Replicas are whoever registered at start-up, and
+  a full cluster restart loses everything.
+
 ## Source layout
 
 - **`replica/`**: `ReplicaImpl` (the state machine plus the propose/commit/recover protocol)
@@ -57,6 +83,7 @@ sequencer's local state.
 - **`client/`**: `AuctionClient`, the same end-to-end smoke test as the single-server
   version.
 - **`proto/auction.proto`**: the gRPC service and message definitions.
+- **`src/test/`**: the replication tests described above.
 
 ## Prerequisites
 

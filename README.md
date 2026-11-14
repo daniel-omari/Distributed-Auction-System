@@ -1,5 +1,7 @@
 # Distributed Auction System
 
+[![CI](https://github.com/daniel-omari/Distributed-Auction-System/actions/workflows/ci.yml/badge.svg)](https://github.com/daniel-omari/Distributed-Auction-System/actions/workflows/ci.yml)
+
 A client-server auction platform built in Java, implemented in two stages: first as a
 single authoritative server, then re-architected into a fault-tolerant, replicated
 system that keeps running when individual servers crash.
@@ -9,11 +11,11 @@ separately: **Java RMI** for object-oriented remote calls between server compone
 and **gRPC / Protocol Buffers** for the language-neutral interface that clients talk to.
 Built for the Distributed Systems module (SCC.331) at Lancaster University.
 
-## The two implementations
+## What's in the repository
 
-The repository contains two self-contained Maven projects. The second builds directly
-on the design of the first, which makes the jump from "make it work" to "make it
-survive failure" easy to follow.
+Three self-contained Maven projects. The first two are the coursework: the second
+builds directly on the design of the first, which makes the jump from "make it work"
+to "make it survive failure" easy to follow. The third is a REST gateway added later.
 
 | Project | What it is | Key ideas |
 |---------|------------|-----------|
@@ -78,6 +80,8 @@ committed log before serving traffic.
 - **Java RMI** - remote calls between the front-end and the auction servers/replicas
 - **gRPC + Protocol Buffers** - the client-facing API (`proto/auction.proto`)
 - **Maven** - build, dependency management, and protobuf/gRPC code generation
+- **Spring Boot + Spring Data JPA** - the REST gateway and its audit log
+- **JUnit 5** - replication tests for the cluster, plus unit and controller tests for the gateway
 - **Bash / Make** - scripts to launch and tear down the multi-process system
 
 ## Repository layout
@@ -93,13 +97,22 @@ committed log before serving traffic.
 |   |-- server.sh             # build and launch everything
 |   `-- Makefile              # `make clean` to stop processes and tidy up
 |
-`-- replicated-auction/       # Stage 2: fault-tolerant, replicated version
-    |-- proto/
-    `-- src/main/java/
-        |-- client/           # sample gRPC client / smoke test
-        |-- common/           # operation, result, and log-entry types shared by replicas
-        |-- frontend/         # gRPC front-end + RMI admin + leader election
-        `-- replica/          # the replica: state machine + replication protocol
+|-- replicated-auction/       # Stage 2: fault-tolerant, replicated version
+|   |-- proto/
+|   `-- src/main/java/
+|       |-- client/           # sample gRPC client / smoke test
+|       |-- common/           # operation, result, and log-entry types shared by replicas
+|       |-- frontend/         # gRPC front-end + RMI admin + leader election
+|       `-- replica/          # the replica: state machine + replication protocol
+|
+`-- rest-gateway/             # Spring Boot REST API in front of the gRPC front-end
+    `-- src/
+        |-- main/java/gateway/
+        |   |-- api/          # controller, DTOs, error mapping
+        |   |-- service/      # gateway logic behind a backend interface
+        |   |-- grpc/         # gRPC client adapter for the front-end
+        |   `-- audit/        # JPA audit log
+        `-- test/             # service unit tests + controller slice tests
 ```
 
 ## Running it
@@ -110,7 +123,7 @@ Each project has its own README with prerequisites and step-by-step instructions
 - [replicated-auction/README.md](replicated-auction/README.md)
 - [rest-gateway/README.md](rest-gateway/README.md)
 
-The short version, from either project directory:
+The short version, from either auction project's directory:
 
 ```bash
 ./server.sh        # builds with Maven, then starts the registry, servers, and front-end
