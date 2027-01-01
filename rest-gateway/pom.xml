@@ -8,7 +8,7 @@
   <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>
-    <version>3.2.5</version>
+    <version>4.2.1</version>
     <relativePath/>
   </parent>
 
@@ -20,16 +20,16 @@
   <properties>
     <java.version>17</java.version>
     <!-- Kept in lockstep with replicated-auction so both speak the same protocol. -->
-    <grpc.version>1.63.0</grpc.version>
-    <protobuf.version>3.25.3</protobuf.version>
-    <springdoc.version>2.5.0</springdoc.version>
+    <grpc.version>1.86.0</grpc.version>
+    <protobuf.version>3.25.9</protobuf.version>
+    <springdoc.version>3.3.1</springdoc.version>
   </properties>
 
   <dependencies>
     <!-- Web + validation + persistence + ops -->
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-web</artifactId>
+      <artifactId>spring-boot-starter-webmvc</artifactId>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
@@ -93,7 +93,13 @@
 
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-test</artifactId>
+      <artifactId>spring-boot-starter-webmvc-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.grpc</groupId>
+      <artifactId>grpc-inprocess</artifactId>
+      <version>${grpc.version}</version>
       <scope>test</scope>
     </dependency>
   </dependencies>

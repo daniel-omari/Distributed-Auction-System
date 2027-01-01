@@ -6,27 +6,28 @@ import java.util.List;
 import common.*;
 
 /**
- * RMI contract implemented by every replica. The front-end uses it to drive
- * client operations and leader election, and replicas use it to talk to one
- * another during replication and recovery.
+ * RMI contract implemented by every replica. The front-end uses it to run client
+ * operations and elections, and the leader uses it to replicate its log.
  */
 public interface ReplicatedAuction extends Remote {
-    // Entry point used by the front-end to run a state-mutating operation at the sequencer.
-    OperationResult handleClientOperation(Operation op, List<String> memberList) throws RemoteException;
+    // Runs a state-changing operation at the leader.
+    OperationResult handleClientOperation(Operation op, List<String> members) throws RemoteException;
 
-    // The two phases the sequencer runs on the other replicas.
-    boolean propose(long seqNo, Operation op) throws RemoteException;
-    boolean commitUpTo(long seqNo) throws RemoteException;
+    // Leader to follower: entries that go after prevSeq, and how far the leader has committed.
+    AppendResult append(long term, long prevSeq, long prevTerm, List<LogEntry> entries, long leaderCommit)
+            throws RemoteException;
 
-    // Lets a joining or recovering replica fetch committed entries it's missing.
-    List<LogEntry> getEntriesAfter(long fromSeq) throws RemoteException;
+    // Front-end to leader: bring every member up to date. True if a majority answered.
+    boolean sync(List<String> members) throws RemoteException;
 
-    // Leader detection and promotion.
+    // The two steps of an election. A replica that has only just started has an empty log and
+    // may not vote, except when the very first leader is chosen.
+    Vote requestVote(long term, boolean firstElection) throws RemoteException;
+    boolean lead(long term, List<String> members) throws RemoteException;
+
     long getLastCommittedSeqNo() throws RemoteException;
-    boolean isSequencer() throws RemoteException;
-    void setSequencer(boolean isLeader) throws RemoteException;
 
-    // Read-only queries the front-end runs against the current sequencer.
+    // Read-only queries the front-end runs against the current leader.
     AuctionItem getSpec(int itemID) throws RemoteException;
     AuctionItem[] listItems() throws RemoteException;
 }

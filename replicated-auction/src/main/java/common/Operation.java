@@ -1,18 +1,23 @@
 package common;
 
 import java.io.Serializable;
+import java.util.UUID;
 
 /**
  * A single state-mutating request (register, new auction, bid, or close) packaged
  * as one serializable object. The front-end builds these from incoming gRPC calls
- * and hands them to the sequencer, which replicates and applies them in order.
+ * and hands them to the leader, which replicates and applies them in order.
  *
  * Not every field is meaningful for every type - the static factory methods set
  * only the fields each operation needs and leave the rest at their defaults.
+ *
+ * The id stays the same when the front-end retries an operation after a leader crash, so
+ * the replicas can tell a retry from a new request and never apply it twice.
  */
 public class Operation implements Serializable {
-    public enum Type { REGISTER, NEW_AUCTION, BID, CLOSE }
+    public enum Type { REGISTER, NEW_AUCTION, BID, CLOSE, NEW_LEADER }
 
+    public final UUID id = UUID.randomUUID();
     public final Type type;
     public final int userId;
     public final String email;        // REGISTER
@@ -48,5 +53,10 @@ public class Operation implements Serializable {
 
     public static Operation close(int userId, int itemId) {
         return new Operation(Type.CLOSE, userId, null, null, null, 0, itemId, 0);
+    }
+
+    /** Changes nothing. A new leader commits one to settle whatever its predecessor left unfinished. */
+    public static Operation newLeader() {
+        return new Operation(Type.NEW_LEADER, 0, null, null, null, 0, 0, 0);
     }
 }

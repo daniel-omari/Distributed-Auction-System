@@ -17,7 +17,7 @@ write_pid() {  # write_pid <name> <pid>
 
 echo "Stopping old processes..."
 # Best-effort stop anything left over
-pkill -x rmiregistry || true
+pkill -f "rmiregistry.* $REG_PORT" || true   # only the one on our port
 pkill -f 'server\.ServerMain' || true
 pkill -f 'frontend\.FrontEndServer' || true
 # Also stop anything from prior .pids

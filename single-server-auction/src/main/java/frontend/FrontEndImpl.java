@@ -1,5 +1,6 @@
 package frontend;
 
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import server.*;
 import java.rmi.registry.LocateRegistry;
@@ -8,8 +9,8 @@ import java.rmi.registry.Registry;
 /**
  * gRPC service implementation that acts as an adapter in front of the RMI auction
  * server. Each gRPC call is translated into the equivalent RMI call, and the RMI
- * result is mapped back into the gRPC reply types. Any RMI failure is surfaced to
- * the client through {@code resp.onError}.
+ * result is mapped back into the gRPC reply types. An RMI failure reaches the client
+ * as UNAVAILABLE, and an unknown seller as NOT_FOUND.
  */
 public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
     private final Auction auction;
@@ -19,6 +20,14 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
         this.auction = (Auction) reg.lookup("AuctionServer");
     }
 
+    FrontEndImpl(Auction auction) {
+        this.auction = auction;
+    }
+
+    private static Throwable unavailable(Exception e) {
+        return Status.UNAVAILABLE.withDescription("The auction server did not answer").withCause(e).asRuntimeException();
+    }
+
     @Override
     public void register(RegisterRequest req, StreamObserver<RegisterReply> resp) {
         try {
@@ -26,7 +35,7 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             resp.onNext(RegisterReply.newBuilder().setUserId(id).build());
             resp.onCompleted();
         } catch (Exception e) {
-            resp.onError(e);
+            resp.onError(unavailable(e));
         }
     }
 
@@ -36,11 +45,15 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             // Repackage the request fields into the RMI sale-item type and forward it.
             AuctionSaleItem saleItem = new AuctionSaleItem(req.getName(), req.getDescription(), req.getReservePrice());
             int newItemId = auction.newAuction(req.getUserId(), saleItem);
+            if (newItemId < 0) {
+                resp.onError(Status.NOT_FOUND.withDescription("unknown user").asRuntimeException());
+                return;
+            }
 
             resp.onNext(NewAuctionReply.newBuilder().setItemId(newItemId).build());
             resp.onCompleted();
         } catch (Exception e) {
-            resp.onError(e);
+            resp.onError(unavailable(e));
         }
     }
 
@@ -51,7 +64,7 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             resp.onNext(BidReply.newBuilder().setSuccess(success).build());
             resp.onCompleted();
         } catch (Exception e) {
-            resp.onError(e);
+            resp.onError(unavailable(e));
         }
     }
 
@@ -69,7 +82,7 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             resp.onNext(replyBuilder.build());
             resp.onCompleted();
         } catch (Exception e) {
-            resp.onError(e);
+            resp.onError(unavailable(e));
         }
     }
 
@@ -83,7 +96,7 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             resp.onNext(grpcItem);
             resp.onCompleted();
         } catch (Exception e) {
-            resp.onError(e);
+            resp.onError(unavailable(e));
         }
     }
 
@@ -103,7 +116,7 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase {
             resp.onNext(builder.build());
             resp.onCompleted();
         } catch (Exception e) {
-            resp.onError(e);
+            resp.onError(unavailable(e));
         }
     }
 

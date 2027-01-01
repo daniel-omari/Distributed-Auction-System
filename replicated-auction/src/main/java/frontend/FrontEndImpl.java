@@ -1,301 +1,215 @@
 package frontend;
 
+import common.Operation;
+import common.OperationResult;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
-import common.*;
-import replica.*;
+import replica.AuctionItem;
+import replica.ReplicaImpl;
+import replica.ReplicatedAuction;
+import replica.Vote;
 
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
-import java.rmi.RemoteException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 
 /**
- * The front-end. Clients talk to it over gRPC; it forwards each call to the
- * current sequencer (leader) over RMI and maps the reply back to gRPC.
+ * The front-end. Clients talk to it over gRPC; it forwards each call to the current
+ * leader over RMI and maps the reply back to gRPC.
  *
- * It also tracks replica membership and the current leader, and runs leader
- * election: if a call to the leader fails, it probes the surviving replicas,
- * promotes the one with the most committed operations, and retries. State-mutating
- * calls go through the leader's replication protocol; read-only calls (getSpec,
- * listItems) are answered straight from the leader's local state.
+ * It also tracks the replicas and runs the elections. If a call to the leader fails, it
+ * asks the replicas for their votes in a new term, and once a majority has answered it
+ * makes the one with the most complete log the leader. The call is then repeated. An
+ * operation keeps its id, so the replicas recognise one they have already applied.
  */
 public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase implements FrontEndAdmin {
 
-    private volatile String sequencerName = null;
-    private final List<String> memberList = new ArrayList<>();
+    private static final int ATTEMPTS = 3;
+
+    private final List<String> members = new ArrayList<>();
+    private volatile String leader = null;
+    private long term = 0;
+    private boolean everLed = false;
+
+    /** A call that goes to the leader. */
+    private interface LeaderCall<T> {
+        T run(ReplicatedAuction leader) throws Exception;
+    }
 
     // ===== FrontEndAdmin (RMI) =====
 
+    /** Adds a replica. The first one leads, and later ones get the leader's log. */
     @Override
-    public String getCurrentSequencerName() throws RemoteException {
-        return sequencerName;
+    public synchronized void registerReplica(String rmiName) {
+        if (!members.contains(rmiName)) members.add(rmiName);
+        try {
+            if (leader == null || leader.equals(rmiName) || !lookup(leader).sync(List.copyOf(members))) elect();
+        } catch (Exception e) {
+            elect();
+        }
+        System.out.println("Registered " + rmiName + "; leader=" + leader);
     }
 
-    @Override
-    public void registerReplica(int id, String rmiName) throws RemoteException {
-        synchronized (memberList) {
-            if (!memberList.contains(rmiName)) {
-                memberList.add(rmiName);
-            }
-        }
-
-        // The first replica to register becomes the sequencer.
-        if (sequencerName == null) {
-            try {
-                ReplicatedAuction r = lookup(rmiName);
-                r.setSequencer(true);
-                sequencerName = rmiName;
-                System.out.println("Initialized sequencer to " + rmiName);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-        }
-
-        System.out.println("Registered replica " + rmiName + "; leader=" + sequencerName);
-    }
-
-    // ===== gRPC reads (answered directly by the leader's local state) =====
+    // ===== gRPC reads (answered from the leader's local state) =====
 
     @Override
     public void getSpec(GetSpecRequest req, StreamObserver<Item> resp) {
-        while (true) {
-            try {
-                ReplicatedAuction leader = lookupLeader();
-                AuctionItem rmiItem = leader.getSpec(req.getItemId());
-
-                // A missing item yields an Item with default (zero/empty) fields.
-                Item grpcItem = (rmiItem == null) ? Item.newBuilder().build() : toGrpcItem(rmiItem);
-                resp.onNext(grpcItem);
-                resp.onCompleted();
-                return;
-            } catch (Exception e) {
-                // Leader unreachable: elect a new one and retry. Give up only if none survive.
-                System.out.println("getSpec failed, electing new leader...");
-                electNewLeader();
-                if (sequencerName == null) {
-                    resp.onError(new RuntimeException("System Unavailable: No replicas found"));
-                    return;
-                }
-            }
-        }
+        reply(resp, () -> {
+            AuctionItem item = atLeader(r -> r.getSpec(req.getItemId()));
+            // A missing item yields an Item with default (zero/empty) fields.
+            return item == null ? Item.getDefaultInstance() : toGrpcItem(item);
+        });
     }
 
     @Override
     public void listItems(Empty req, StreamObserver<ListReply> resp) {
-        while (true) {
-            try {
-                ReplicatedAuction leader = lookupLeader();
-                AuctionItem[] rmiItems = leader.listItems();
-
-                ListReply.Builder replyBuilder = ListReply.newBuilder();
-                for (AuctionItem item : rmiItems) {
-                    replyBuilder.addItems(toGrpcItem(item));
-                }
-
-                resp.onNext(replyBuilder.build());
-                resp.onCompleted();
-                return;
-            } catch (Exception e) {
-                System.out.println("listItems failed, electing new leader...");
-                electNewLeader();
-                if (sequencerName == null) {
-                    resp.onError(new RuntimeException("System Unavailable: No replicas found"));
-                    return;
-                }
-            }
-        }
+        reply(resp, () -> {
+            ListReply.Builder list = ListReply.newBuilder();
+            for (AuctionItem item : atLeader(ReplicatedAuction::listItems)) list.addItems(toGrpcItem(item));
+            return list.build();
+        });
     }
 
-    // ===== gRPC state-mutating calls (routed through the leader's replication protocol) =====
+    // ===== gRPC state-changing calls (replicated by the leader) =====
 
     @Override
     public void register(RegisterRequest req, StreamObserver<RegisterReply> resp) {
-        while (true) {
-            try {
-                ReplicatedAuction leader = lookupLeader();
-                Operation op = Operation.register(req.getEmail());
-                OperationResult result = leader.handleClientOperation(op, membersSnapshot());
-
-                if (result != null && result.ok) {
-                    resp.onNext(RegisterReply.newBuilder().setUserId(result.userId).build());
-                    resp.onCompleted();
-                    return;
-                }
-
-                // Stale leader: force re-election and retry.
-                if (isWrongLeader(result)) {
-                    throw new RemoteException("Wrong leader");
-                }
-
-                resp.onError(new RuntimeException(result != null ? result.error : "Unknown error"));
-                return;
-            } catch (Exception e) {
-                System.out.println("Register failed, electing new leader...");
-                electNewLeader();
-                if (sequencerName == null) {
-                    resp.onError(e);
-                    return;
-                }
-            }
-        }
+        reply(resp, () -> RegisterReply.newBuilder()
+                .setUserId(accepted(Operation.register(req.getEmail())).userId).build());
     }
 
     @Override
     public void newAuction(NewAuctionRequest req, StreamObserver<NewAuctionReply> resp) {
-        while (true) {
-            try {
-                ReplicatedAuction leader = lookupLeader();
-                Operation op = Operation.newAuction(
-                        req.getUserId(),
-                        req.getName(),
-                        req.getDescription(),
-                        req.getReservePrice());
-                OperationResult result = leader.handleClientOperation(op, membersSnapshot());
-
-                if (result != null && result.ok) {
-                    resp.onNext(NewAuctionReply.newBuilder().setItemId(result.itemId).build());
-                    resp.onCompleted();
-                    return;
-                }
-
-                if (isWrongLeader(result)) {
-                    throw new RemoteException("Wrong leader");
-                }
-
-                resp.onError(new RuntimeException(result != null ? result.error : "Failed"));
-                return;
-            } catch (Exception e) {
-                System.out.println("newAuction failed, electing new leader...");
-                electNewLeader();
-                if (sequencerName == null) {
-                    resp.onError(e);
-                    return;
-                }
-            }
-        }
+        reply(resp, () -> NewAuctionReply.newBuilder().setItemId(accepted(Operation.newAuction(
+                req.getUserId(), req.getName(), req.getDescription(), req.getReservePrice())).itemId).build());
     }
 
     @Override
     public void bid(BidRequest req, StreamObserver<BidReply> resp) {
-        while (true) {
-            try {
-                ReplicatedAuction leader = lookupLeader();
-                Operation op = Operation.bid(req.getUserId(), req.getItemId(), req.getPrice());
-                OperationResult result = leader.handleClientOperation(op, membersSnapshot());
-
-                if (result != null && result.ok) {
-                    resp.onNext(BidReply.newBuilder().setSuccess(result.bidOk).build());
-                    resp.onCompleted();
-                    return;
-                } else if (isWrongLeader(result)) {
-                    throw new RemoteException("Wrong leader");
-                } else {
-                    // A genuine rejection (e.g. below reserve) - report it as an unsuccessful bid.
-                    resp.onNext(BidReply.newBuilder().setSuccess(false).build());
-                    resp.onCompleted();
-                    return;
-                }
-            } catch (Exception e) {
-                electNewLeader();
-                if (sequencerName == null) {
-                    resp.onError(e);
-                    return;
-                }
-            }
-        }
+        reply(resp, () -> {
+            OperationResult r = replicated(Operation.bid(req.getUserId(), req.getItemId(), req.getPrice()));
+            return BidReply.newBuilder().setSuccess(r.ok && r.bidOk).build();
+        });
     }
 
     @Override
     public void closeAuction(CloseRequest req, StreamObserver<AuctionResult> resp) {
-        while (true) {
-            try {
-                ReplicatedAuction leader = lookupLeader();
-                Operation op = Operation.close(req.getUserId(), req.getItemId());
-                OperationResult result = leader.handleClientOperation(op, membersSnapshot());
+        reply(resp, () -> {
+            OperationResult r = replicated(Operation.close(req.getUserId(), req.getItemId()));
+            // A refused close (wrong owner or already closed) gives a zeroed result.
+            return !r.ok ? AuctionResult.getDefaultInstance() : AuctionResult.newBuilder()
+                    .setItemId(r.closeItem).setWinningUser(r.closeWinner).setPrice(r.closePrice).build();
+        });
+    }
 
-                if (result != null && result.ok) {
-                    AuctionResult reply = AuctionResult.newBuilder()
-                            .setItemId(result.closeItem)
-                            .setWinningUser(result.closeWinner)
-                            .setPrice(result.closePrice)
-                            .build();
-                    resp.onNext(reply);
-                    resp.onCompleted();
-                    return;
-                } else if (isWrongLeader(result)) {
-                    throw new RemoteException("Wrong leader");
-                } else {
-                    // Close was refused (wrong owner or already closed) - return a zeroed result.
-                    resp.onNext(AuctionResult.newBuilder().build());
-                    resp.onCompleted();
-                    return;
-                }
-            } catch (Exception e) {
-                electNewLeader();
-                if (sequencerName == null) {
-                    resp.onError(e);
-                    return;
+    // ===== Talking to the leader =====
+
+    /** Sends one reply, or a gRPC status a client can act on. */
+    private static <T> void reply(StreamObserver<T> resp, Callable<T> call) {
+        T value;
+        try {
+            value = call.call();
+        } catch (Exception e) {
+            resp.onError(Status.fromThrowable(e).asRuntimeException());
+            return;
+        }
+        resp.onNext(value);
+        resp.onCompleted();
+    }
+
+    private OperationResult accepted(Operation op) {
+        OperationResult result = replicated(op);
+        if (!result.ok) throw Status.NOT_FOUND.withDescription(result.error).asRuntimeException();
+        return result;
+    }
+
+    private OperationResult replicated(Operation op) {
+        return atLeader(r -> {
+            OperationResult result = r.handleClientOperation(op, snapshot());
+            if (result.retry) throw new IllegalStateException(result.error);
+            return result;
+        });
+    }
+
+    /** Runs the call at the leader. If that fails, elects a new one and repeats it there. */
+    private <T> T atLeader(LeaderCall<T> call) {
+        String reason = "no leader";
+        for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+            String tried = leader;
+            if (tried != null) {
+                try {
+                    return call.run(lookup(tried));
+                } catch (Exception e) {
+                    reason = e.getMessage();
+                    System.out.println("Call to " + tried + " failed: " + reason);
                 }
             }
+            if (!replaceLeader(tried)) break;
         }
+        throw Status.UNAVAILABLE.withDescription("No majority of replicas is available (" + reason + ")")
+                .asRuntimeException();
     }
 
     // ===== Leader election =====
 
+    /** Elects a new leader, unless another call has already replaced the one that failed. */
+    private synchronized boolean replaceLeader(String failed) {
+        if (leader != null && !leader.equals(failed)) return true;
+        return elect();
+    }
+
     /**
-     * Picks a new sequencer from the surviving replicas. Every reachable replica
-     * is demoted, then the one reporting the highest committed sequence number is
-     * promoted - so the most up-to-date replica leads and no committed operations
-     * are lost. Sets {@code sequencerName} to null if nothing is reachable.
+     * Collects votes for a new term and appoints the voter with the most complete log: the
+     * latest last term, then the longest. Every committed operation is on a majority of
+     * replicas and a majority has to vote, so at least one voter has each of them, and the
+     * most complete log has them all.
      */
-    private synchronized void electNewLeader() {
-        System.out.println("Electing new leader...");
-        sequencerName = null;
-
-        long maxSeq = -1;
-        String bestCandidate = null;
-
-        for (String member : membersSnapshot()) {
+    private synchronized boolean elect() {
+        leader = null;
+        term++;
+        int votes = 0;
+        String best = null;
+        Vote bestVote = null;
+        for (String member : members) {
             try {
-                ReplicatedAuction r = lookup(member);
-                long seq = r.getLastCommittedSeqNo();
-                r.setSequencer(false);
-                if (seq > maxSeq) {
-                    maxSeq = seq;
-                    bestCandidate = member;
+                Vote v = lookup(member).requestVote(term, !everLed);
+                if (!v.granted()) {
+                    term = Math.max(term, v.term());    // behind after a restart: catch up for next time
+                    continue;
+                }
+                votes++;
+                if (bestVote == null || v.lastTerm() > bestVote.lastTerm()
+                        || (v.lastTerm() == bestVote.lastTerm() && v.lastSeq() > bestVote.lastSeq())) {
+                    best = member;
+                    bestVote = v;
                 }
             } catch (Exception e) {
                 // Unreachable replica - skip it.
             }
         }
-
-        if (bestCandidate != null) {
-            try {
-                ReplicatedAuction newLeader = lookup(bestCandidate);
-                newLeader.setSequencer(true);
-                sequencerName = bestCandidate;
-                System.out.println("Elected new sequencer: " + sequencerName);
-            } catch (Exception e) {
-                System.out.println("Failed to set new sequencer: " + e.getMessage());
-            }
-        } else {
-            System.out.println("FATAL: No reachable replicas found.");
+        if (best == null || votes < ReplicaImpl.majority(members.size())) {
+            System.out.println("No leader: " + votes + " of " + members.size() + " replicas could vote");
+            return false;
         }
+        try {
+            if (lookup(best).lead(bestVote.term(), List.copyOf(members))) {
+                leader = best;
+                everLed = true;
+                System.out.println("Elected " + best + " for term " + bestVote.term());
+                return true;
+            }
+        } catch (Exception e) {
+            System.out.println(best + " failed while taking over: " + e.getMessage());
+        }
+        return false;
     }
 
     // ===== Helpers =====
 
-    /** True if the replica replied that it is no longer the leader. */
-    private static boolean isWrongLeader(OperationResult result) {
-        return result != null && !result.ok && "Not leader".equals(result.error);
-    }
-
-    /** A point-in-time copy of the membership list (the leader needs the full set, including itself). */
-    private List<String> membersSnapshot() {
-        synchronized (memberList) {
-            return new ArrayList<>(memberList);
-        }
+    private synchronized List<String> snapshot() {
+        return List.copyOf(members);
     }
 
     /** Maps a replica's {@link AuctionItem} onto the generated gRPC {@link Item}. */
@@ -309,15 +223,8 @@ public class FrontEndImpl extends AuctionServiceGrpc.AuctionServiceImplBase impl
                 .build();
     }
 
-    /** Looks up a replica by name in the local RMI registry. */
-    private ReplicatedAuction lookup(String rmiName) throws Exception {
+    private static ReplicatedAuction lookup(String rmiName) throws Exception {
         Registry reg = LocateRegistry.getRegistry();
         return (ReplicatedAuction) reg.lookup(rmiName);
-    }
-
-    /** Returns a remote reference to the current sequencer, or fails if none is set. */
-    private ReplicatedAuction lookupLeader() throws Exception {
-        if (sequencerName == null) throw new IllegalStateException("No sequencer set");
-        return lookup(sequencerName);
     }
 }
