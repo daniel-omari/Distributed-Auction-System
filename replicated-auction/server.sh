@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Stopping old processes..."
-pkill -x rmiregistry || true
+pkill -f "rmiregistry.* $REG_PORT" || true   # only the one on our port
 pkill -f 'replica\.ReplicaMain' || true
 pkill -f 'frontend\.FrontEndServer' || true
 # Clean up any leftover pid files

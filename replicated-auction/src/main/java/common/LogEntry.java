@@ -3,18 +3,9 @@ package common;
 import java.io.Serializable;
 
 /**
- * One slot in a replica's replicated log: an operation tagged with the sequence
- * number the sequencer assigned it. {@code committed} flips to true once the entry
- * has been applied to the state machine.
+ * One slot in a replica's replicated log: an operation, the sequence number its leader
+ * gave it, and the term that leader was elected in. Two logs that hold the same term at
+ * the same sequence number hold the same operations up to that point.
  */
-public class LogEntry implements Serializable {
-    public final long seqNo;
-    public final Operation op;
-    public boolean committed;
-
-    public LogEntry(long seqNo, Operation op) {
-        this.seqNo = seqNo;
-        this.op = op;
-        this.committed = false;
-    }
+public record LogEntry(long seqNo, long term, Operation op) implements Serializable {
 }

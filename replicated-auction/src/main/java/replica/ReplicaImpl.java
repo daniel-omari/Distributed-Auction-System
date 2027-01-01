@@ -2,40 +2,47 @@ package replica;
 
 import common.*;
 
-import java.rmi.server.UnicastRemoteObject;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
+import java.rmi.server.UnicastRemoteObject;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A single replica of the auction service.
  *
- * Every replica keeps the full auction state machine in memory plus a replicated
- * log of the operations that produced it. One replica acts as the sequencer
- * (leader): it assigns each operation a sequence number and drives a two-phase
- * propose/commit protocol so that all replicas apply the same operations in the
- * same order.
+ * Every replica keeps the full auction state in memory, plus the log of operations that
+ * produced it. One replica leads: it gives each operation the next sequence number and
+ * replicates its log to the others, which apply the same operations in the same order.
  *
- *   - handleClientOperation: leader-only entry point for state-mutating calls.
- *   - propose / commitUpTo:  the replication protocol the leader runs on followers.
- *   - getEntriesAfter:       lets a lagging or recovering replica catch up.
+ * The protocol follows Raft, except that the front-end runs the elections:
  *
- * Read-only calls (getSpec, listItems) are served straight from local state.
+ *   - Every leader has a term, higher than any before it. Replicas refuse a leader from an
+ *     older term, so one that was replaced can't commit anything more.
+ *   - Entries are only added after the entry they followed at the leader. A replica that
+ *     missed something refuses, and the leader resends from its last committed entry.
+ *   - An operation is committed once a majority has it. An election also needs a majority
+ *     and picks the most complete log, so the winner always has every committed operation.
  */
 public class ReplicaImpl extends UnicastRemoteObject implements ReplicatedAuction {
 
-    // ----- sequencing & log state -----
-    private boolean isLeader = false;
-    private long lastSeqAssigned = 0;   // highest sequence number this leader has handed out
-    private long lastCommitted = 0;     // highest sequence number committed locally
-    private long lastApplied = 0;       // highest sequence number applied to the state machine
-    private TreeMap<Long, LogEntry> log = new TreeMap<>();
+    // ----- replication state, guarded by `this`, which is never held during a remote call -----
+    private final List<LogEntry> log = new ArrayList<>();   // sequence number n is at index n - 1
+    private long term = 0;
+    private long lastCommitted = 0;
+    private boolean leading = false;
+    private boolean joining = true;                         // no log from a leader yet, so no vote
+    private final Map<UUID, OperationResult> results = new HashMap<>();
+
+    // ----- leader only -----
+    private final Object leaderLock = new Object();         // one client operation at a time
+    private final Map<String, Long> replicated = new HashMap<>();   // how far each member's log is known to match
 
     // ----- in-memory state machine (ConcurrentHashMap so reads stay safe alongside the apply path) -----
     private final Map<Integer, String> registeredUsers = new ConcurrentHashMap<>();
@@ -47,11 +54,9 @@ public class ReplicaImpl extends UnicastRemoteObject implements ReplicatedAuctio
     private final AtomicInteger itemIDCounter = new AtomicInteger(0);
 
     // ----- identity -----
-    private final int id;
     private final String myName;
 
-    public ReplicaImpl(int id, String rmiName) throws RemoteException {
-        this.id = id;
+    public ReplicaImpl(String rmiName) throws RemoteException {
         this.myName = rmiName;
     }
 
@@ -67,7 +72,7 @@ public class ReplicaImpl extends UnicastRemoteObject implements ReplicatedAuctio
         return activeItems.values().toArray(new AuctionItem[0]);
     }
 
-    // ================= Local state-machine mutations (only ever called via apply) =================
+    // ================= Local state-machine mutations (only ever called via execute) =================
 
     private int newAuction(int userID, AuctionSaleItem item) {
         if (!registeredUsers.containsKey(userID)) {
@@ -131,125 +136,188 @@ public class ReplicaImpl extends UnicastRemoteObject implements ReplicatedAuctio
         return uid;
     }
 
-    // ================= Replication core =================
+    // ================= Leader =================
 
     @Override
-    public synchronized OperationResult handleClientOperation(Operation op, List<String> memberList) throws RemoteException {
-        if (!isLeader) {
-            // The front-end should only ever route mutations to the current leader.
-            return OperationResult.fail("Not leader");
-        }
-
-        // Assign the next sequence number and record the operation in our own log.
-        long seqNo = ++lastSeqAssigned;
-        log.put(seqNo, new LogEntry(seqNo, op));
-
-        // Propose to every other member, counting acknowledgements (we ack ourselves).
-        // Unreachable replicas are simply skipped.
-        int acks = 1;
-        int required = majority(memberList.size());
-
-        for (String member : memberList) {
-            if (member.equals(myName)) continue;
-            try {
-                ReplicatedAuction stub = lookup(member);
-                stub.propose(seqNo, op);
-                acks++;
-            } catch (Exception e) {
-                // Replica is down or unreachable - ignore it.
+    public OperationResult handleClientOperation(Operation op, List<String> members) throws RemoteException {
+        synchronized (leaderLock) {
+            long myTerm;
+            synchronized (this) {
+                if (!leading) return OperationResult.retry("Not leader");
+                OperationResult earlier = results.get(op.id);
+                if (earlier != null) return earlier;        // a retry of something already done
+                myTerm = term;
             }
-        }
 
-        // With a majority on board, commit locally and tell the followers to commit too.
-        if (acks >= required) {
-            LogEntry entry = log.get(seqNo);
-            entry.committed = true;
-            lastCommitted = seqNo;
+            // Ask first. Without a majority the operation is refused before it enters any log.
+            if (!replicate(myTerm, members)) return OperationResult.retry("Quorum not reached");
 
-            OperationResult result = apply(op);
-            lastApplied = seqNo;
-
-            for (String member : memberList) {
-                if (member.equals(myName)) continue;
-                try {
-                    ReplicatedAuction stub = lookup(member);
-                    stub.commitUpTo(seqNo);
-                } catch (Exception e) {
-                    // Ignore unreachable replicas; they'll catch up via getEntriesAfter.
+            synchronized (this) {
+                if (!leading || term != myTerm) return OperationResult.retry("Not leader");
+                // A retry may already be in the log, waiting for its majority.
+                if (log.stream().skip(lastCommitted).noneMatch(e -> e.op().id.equals(op.id))) {
+                    log.add(new LogEntry(log.size() + 1, myTerm, op));
                 }
             }
-            return result;
+            if (!replicate(myTerm, members)) {
+                // The majority disappeared in between. The entry stays, and either commits with
+                // the next operation or is settled by the next leader.
+                return OperationResult.retry("Quorum lost while replicating");
+            }
+            replicate(myTerm, members);     // tells the followers it's committed
+
+            synchronized (this) {
+                OperationResult result = results.get(op.id);
+                return result != null ? result : OperationResult.retry("Not leader");
+            }
         }
-
-        // Couldn't reach a majority - the operation is not durable, so reject it and give
-        // its sequence number back. Leaving the uncommitted entry in place would burn the
-        // slot: the next operation would commit at seqNo + 1 and every follower would stall
-        // at the gap. Followers that did see this proposal overwrite it on the next propose.
-        log.remove(seqNo);
-        lastSeqAssigned = seqNo - 1;
-        return OperationResult.fail("Quorum not reached");
-    }
-
-    /** Number of members needed for a majority quorum. */
-    private int majority(int n) {
-        return (n / 2) + 1;
     }
 
     @Override
-    public synchronized boolean propose(long seqNo, Operation op) {
-        // Record the proposed entry unless we've already committed something at this slot.
-        LogEntry existing = log.get(seqNo);
-        if (existing == null || !existing.committed) {
-            log.put(seqNo, new LogEntry(seqNo, op));
-            if (seqNo > lastSeqAssigned) lastSeqAssigned = seqNo;
+    public boolean sync(List<String> members) throws RemoteException {
+        synchronized (leaderLock) {
+            long myTerm;
+            synchronized (this) {
+                if (!leading) return false;
+                myTerm = term;
+            }
+            return replicate(myTerm, members);
         }
-        return true;
     }
 
-    @Override
-    public synchronized boolean commitUpTo(long seqNo) {
+    /**
+     * Brings every member's log in line with ours, then commits whatever a majority has.
+     * Returns whether that is everything. Members that can't be reached are skipped.
+     */
+    private boolean replicate(long myTerm, List<String> members) {
+        long target;
+        synchronized (this) {
+            target = log.size();
+        }
+        int have = 1;   // ourselves
+        for (String member : members) {
+            if (!member.equals(myName) && bringUpToDate(member, myTerm)) have++;
+        }
+        synchronized (this) {
+            if (!leading || term != myTerm || have < majority(members.size())) return false;
+            // Only an entry of our own term counts as committed by itself. Earlier ones are
+            // committed along with it (Raft, section 5.4.2).
+            if (target > 0 && entry(target).term() == myTerm) commitUpTo(target);
+            return true;
+        }
+    }
+
+    private boolean bringUpToDate(String member, long myTerm) {
+        long from = replicated.getOrDefault(member, 0L);
         try {
-            long next = lastApplied + 1;
-
-            // If we're missing entries between what we've applied and seqNo, pull them from the leader.
-            if (next < seqNo && !log.containsKey(seqNo)) {
-                String leader = findLeaderName();
-                if (leader != null) {
-                    try {
-                        ReplicatedAuction stub = lookup(leader);
-                        List<LogEntry> missing = stub.getEntriesAfter(lastApplied);
-                        for (LogEntry e : missing) {
-                            log.put(e.seqNo, e);
-                        }
-                    } catch (Exception ignored) {
-                        // Leader unreachable - apply what we can and stop at the first gap.
-                    }
+            ReplicatedAuction stub = lookup(member);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long prevTerm, commit;
+                List<LogEntry> entries;
+                synchronized (this) {
+                    if (!leading || term != myTerm) return false;
+                    from = Math.min(from, log.size());
+                    prevTerm = from == 0 ? 0 : entry(from).term();
+                    entries = new ArrayList<>(log.subList((int) from, log.size()));
+                    commit = lastCommitted;
                 }
-            }
-
-            // Apply committed entries in order, stopping at the first gap.
-            while (next <= seqNo) {
-                LogEntry e = log.get(next);
-                if (e != null) {
-                    e.committed = true;
-                    apply(e.op);
-                    lastApplied = next;
-                    lastCommitted = next;
-                    next++;
-                } else {
-                    break;
+                AppendResult reply = stub.append(myTerm, from, prevTerm, entries, commit);
+                if (reply.ok()) {
+                    replicated.put(member, from + entries.size());
+                    return true;
                 }
+                if (reply.term() > myTerm) {
+                    stepDown(reply.term());
+                    return false;
+                }
+                from = reply.lastCommitted();   // what it has committed always matches our log
             }
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            // Down or unreachable. It's brought up to date the next time it answers.
         }
-
-        return true;
+        replicated.remove(member);
+        return false;
     }
 
-    /** Applies one operation to the local state machine and returns its result. */
-    private OperationResult apply(Operation op) {
+    /** Number of members needed for a majority. */
+    public static int majority(int members) {
+        return members / 2 + 1;
+    }
+
+    // ================= Follower =================
+
+    @Override
+    public synchronized AppendResult append(long leaderTerm, long prevSeq, long prevTerm,
+                                            List<LogEntry> entries, long leaderCommit) {
+        if (leaderTerm < term) return new AppendResult(false, term, lastCommitted);
+        stepDown(leaderTerm);
+
+        if (prevSeq > log.size() || (prevSeq > 0 && entry(prevSeq).term() != prevTerm)) {
+            return new AppendResult(false, term, lastCommitted);
+        }
+        for (LogEntry e : entries) {
+            if (e.seqNo() <= log.size()) {
+                if (entry(e.seqNo()).term() == e.term()) continue;      // already have it
+                log.subList((int) e.seqNo() - 1, log.size()).clear();   // left over from an old leader
+            }
+            log.add(e);
+        }
+        joining = false;
+        commitUpTo(Math.min(leaderCommit, prevSeq + entries.size()));
+        return new AppendResult(true, term, lastCommitted);
+    }
+
+    // ================= Elections (run by the front-end) =================
+
+    @Override
+    public synchronized Vote requestVote(long newTerm, boolean firstElection) {
+        long lastTerm = log.isEmpty() ? 0 : entry(log.size()).term();
+        if (newTerm <= term || (joining && !firstElection)) return new Vote(false, term, lastTerm, log.size());
+        stepDown(newTerm);
+        return new Vote(true, term, lastTerm, log.size());
+    }
+
+    /** Leads from now on, if the term is still the one this replica voted in and a majority follows. */
+    @Override
+    public boolean lead(long newTerm, List<String> members) throws RemoteException {
+        synchronized (leaderLock) {
+            synchronized (this) {
+                if (newTerm != term) return false;
+                leading = true;
+                joining = false;
+                replicated.clear();
+                log.add(new LogEntry(log.size() + 1, newTerm, Operation.newLeader()));
+            }
+            if (!replicate(newTerm, members)) {
+                stepDown(newTerm);
+                return false;
+            }
+            replicate(newTerm, members);
+            return true;
+        }
+    }
+
+    private synchronized void stepDown(long newTerm) {
+        term = Math.max(term, newTerm);
+        leading = false;
+    }
+
+    // ================= Log helpers (callers hold `this`) =================
+
+    private LogEntry entry(long seqNo) {
+        return log.get((int) seqNo - 1);
+    }
+
+    private void commitUpTo(long seqNo) {
+        while (lastCommitted < seqNo) {
+            Operation op = entry(++lastCommitted).op();
+            // A retry can reach two leaders and so be logged twice. Only the first one counts.
+            if (!results.containsKey(op.id)) results.put(op.id, execute(op));
+        }
+    }
+
+    /** Runs one committed operation on the state machine. */
+    private OperationResult execute(Operation op) {
         switch (op.type) {
             case REGISTER -> {
                 int uid = register(op.email);
@@ -271,56 +339,18 @@ public class ReplicaImpl extends UnicastRemoteObject implements ReplicatedAuctio
                 return OperationResult.close(ar.itemID, ar.winningUser, ar.price);
             }
             default -> {
-                return OperationResult.fail("Unknown op");
+                return OperationResult.fail("No result");
             }
         }
     }
 
-    // ================= Sync & helpers =================
-
     @Override
-    public List<LogEntry> getEntriesAfter(long fromSeq) {
-        List<LogEntry> out = new ArrayList<>();
-        synchronized (this) {
-            for (var e : log.tailMap(fromSeq + 1).entrySet()) {
-                LogEntry le = e.getValue();
-                if (le.committed) {
-                    out.add(new LogEntry(le.seqNo, le.op));
-                }
-            }
-        }
-        return out;
-    }
-
-    private String findLeaderName() throws Exception {
-        Registry reg = LocateRegistry.getRegistry();
-        frontend.FrontEndAdmin fe = (frontend.FrontEndAdmin) reg.lookup("FrontEnd");
-        return fe.getCurrentSequencerName();
-    }
-
-    private ReplicatedAuction lookup(String rmiName) throws Exception {
-        Registry reg = LocateRegistry.getRegistry();
-        return (ReplicatedAuction) reg.lookup(rmiName);
-    }
-
-    @Override
-    public long getLastCommittedSeqNo() {
+    public synchronized long getLastCommittedSeqNo() {
         return lastCommitted;
     }
 
-    @Override
-    public boolean isSequencer() {
-        return isLeader;
-    }
-
-    @Override
-    public void setSequencer(boolean isLeader) {
-        this.isLeader = isLeader;
-        if (isLeader) {
-            // A new leader must not reuse sequence numbers below what it has already committed.
-            synchronized (this) {
-                this.lastSeqAssigned = Math.max(this.lastSeqAssigned, this.lastCommitted);
-            }
-        }
+    private static ReplicatedAuction lookup(String rmiName) throws Exception {
+        Registry reg = LocateRegistry.getRegistry();
+        return (ReplicatedAuction) reg.lookup(rmiName);
     }
 }

@@ -13,6 +13,8 @@ import java.rmi.server.UnicastRemoteObject;
  */
 public class FrontEndServer {
     public static void main(String[] args) throws Exception {
+        // Longer than a leader needs to give up on two replicas that hang.
+        System.setProperty("sun.rmi.transport.tcp.responseTimeout", "15000");
         FrontEndImpl svc = new FrontEndImpl();
         Registry reg = LocateRegistry.getRegistry();
 
