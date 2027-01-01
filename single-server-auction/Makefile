@@ -29,7 +29,7 @@ clean:
 	  rmdir .pids 2>/dev/null || true; \
 	fi
 	@echo "Best-effort cleanup with pkill..."
-	-@pkill -x rmiregistry || true
+	-@pkill -f 'rmiregistry.* 1099' || true
 	-@pkill -f 'frontend\.FrontEndServer' || true
 	-@pkill -f 'server\.ServerMain' || true
 	@echo "Maven clean..."

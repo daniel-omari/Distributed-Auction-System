@@ -20,6 +20,8 @@ client  --gRPC-->  FrontEndServer  --Java RMI-->  AuctionServer (in-memory state
   service and maps each gRPC call onto the equivalent RMI call, then maps the result back.
 - **`client/`** - `AuctionClient` is a small smoke test that walks through the full
   lifecycle (register -> list -> bid -> close) plus a handful of edge cases.
+- **`src/test/`** - tests for the auction rules and concurrent bids, and for the front-end
+  over real gRPC and RMI.
 - **`proto/auction.proto`** - the gRPC service and message definitions. Maven generates the
   Java stubs from this at build time.
 
