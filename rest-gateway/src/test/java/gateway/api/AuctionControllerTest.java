@@ -4,10 +4,11 @@ import gateway.grpc.BackendUnavailableException;
 import gateway.service.AuctionGatewayService;
 import gateway.service.ItemNotFoundException;
 import gateway.service.ItemSummary;
+import gateway.service.UnknownUserException;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -17,18 +18,19 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 // Web-slice tests: the HTTP contract (paths, JSON shapes, status codes,
 // validation errors) with the service mocked out.
-@WebMvcTest(AuctionController.class)
+@WebMvcTest(controllers = AuctionController.class, properties = "auction.audit-key=test-key")
 class AuctionControllerTest {
 
     @Autowired
     private MockMvc mvc;
 
-    @MockBean
+    @MockitoBean
     private AuctionGatewayService service;
 
     @Test
@@ -97,5 +99,32 @@ class AuctionControllerTest {
 
         mvc.perform(get("/api/items/1"))
                 .andExpect(status().isServiceUnavailable());
+    }
+
+    @Test
+    void springsOwnErrorsAreProblemDetailsToo() throws Exception {
+        mvc.perform(post("/api/users").contentType(MediaType.APPLICATION_JSON).content("{not json"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON));
+        mvc.perform(get("/api/items/abc"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON));
+    }
+
+    @Test
+    void anUnknownSellerIs404() throws Exception {
+        when(service.createAuction(9, "PC", "", 0)).thenThrow(new UnknownUserException());
+
+        mvc.perform(post("/api/items")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":9,\"name\":\"PC\",\"reservePrice\":0}"))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void theAuditLogNeedsItsKey() throws Exception {
+        mvc.perform(get("/api/audit")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/audit").header("X-Audit-Key", "wrong")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/audit").header("X-Audit-Key", "test-key")).andExpect(status().isOk());
     }
 }

@@ -6,6 +6,10 @@ auction:
   grpc:
     host: localhost
     port: 50055
+    # Long enough for the front-end to replace a crashed leader and retry.
+    timeout: 20s
+  # Needed to read /api/audit. Set it with AUCTION_AUDIT_KEY.
+  audit-key: ""
 
 spring:
   application:
