@@ -18,10 +18,10 @@ jobs:
           java-version: '17'
           cache: maven
 
-      - name: Build single-server auction
+      - name: Build and test single-server auction
         run: mvn -B package -f single-server-auction/pom.xml
 
-      - name: Build replicated auction
+      - name: Build and test replicated auction
         run: mvn -B package -f replicated-auction/pom.xml
 
       - name: Build and test REST gateway

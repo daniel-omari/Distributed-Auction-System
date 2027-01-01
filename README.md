@@ -20,7 +20,7 @@ to "make it survive failure" easy to follow. The third is a REST gateway added l
 | Project | What it is | Key ideas |
 |---------|------------|-----------|
 | [`single-server-auction/`](single-server-auction/) | One authoritative auction server behind a gRPC front-end. | RMI remote objects, a gRPC/RMI adapter, thread-safe shared state. |
-| [`replicated-auction/`](replicated-auction/) | The same auction, replicated across several servers for fault tolerance. | Active replication, a sequencer for total ordering, a replicated log, leader election, and state recovery. |
+| [`replicated-auction/`](replicated-auction/) | The same auction, replicated across several servers for fault tolerance. | A Raft-style replicated log: total ordering, terms, majority elections, exactly-once retries, and state recovery. |
 | [`rest-gateway/`](rest-gateway/) | A Spring Boot JSON/HTTP API in front of the cluster, added later as a personal extension. | REST design, request validation, problem-detail errors, a JPA audit log, OpenAPI docs, tests. |
 
 ## Architecture
@@ -55,24 +55,24 @@ correct, but the auction server is a single point of failure.
 ```mermaid
 flowchart LR
     Client -- gRPC --> FrontEnd
-    FrontEnd -- RMI --> Sequencer[Replica 1 - Sequencer]
-    Sequencer -- propose / commit --> R2[Replica 2]
-    Sequencer -- propose / commit --> R3[Replica 3]
+    FrontEnd -- RMI --> Leader[Replica 1 - Leader]
+    Leader -- append --> R2[Replica 2]
+    Leader -- append --> R3[Replica 3]
 ```
 
 The single server is replaced by a group of replicas, each holding the full auction state
-plus a log of the operations that produced it. One replica is elected **sequencer**
-(leader). Every state-changing operation flows through it:
+plus a log of the operations that produced it. One replica is elected **leader**, and
+every state-changing operation flows through it:
 
-1. The sequencer assigns the operation the next sequence number and appends it to its log.
-2. It **proposes** the operation to the other replicas.
-3. Once a **majority** acknowledges, it commits locally and tells the others to commit too.
+1. The leader gives the operation the next sequence number and appends it to its log.
+2. It sends the operation to the other replicas, which accept it only if their logs match.
+3. Once a **majority** has it, the leader commits it and tells the others to commit too.
 
-Total ordering through a single sequencer keeps every replica's state identical. If the
-sequencer becomes unreachable, the front-end runs a **leader election** - it promotes the
-surviving replica with the most committed operations, so no acknowledged work is lost - and
-retries the request. A replica that joins or restarts catches up by replaying the leader's
-committed log before serving traffic.
+A single order of operations keeps every replica's state identical. The protocol follows
+**Raft**, with the elections run by the front-end. If the leader becomes unreachable, a
+majority votes in the replica with the most complete log, so no acknowledged work is lost,
+and the request is retried without being applied twice. A replica that joins or restarts
+gets the leader's log before it can vote.
 
 ## Tech stack
 
@@ -80,8 +80,8 @@ committed log before serving traffic.
 - **Java RMI** - remote calls between the front-end and the auction servers/replicas
 - **gRPC + Protocol Buffers** - the client-facing API (`proto/auction.proto`)
 - **Maven** - build, dependency management, and protobuf/gRPC code generation
-- **Spring Boot + Spring Data JPA** - the REST gateway and its audit log
-- **JUnit 5** - replication tests for the cluster, plus unit and controller tests for the gateway
+- **Spring Boot 4 + Spring Data JPA** - the REST gateway and its audit log
+- **JUnit** - tests for all three projects, including crashes and restarts in the cluster
 - **Bash / Make** - scripts to launch and tear down the multi-process system
 
 ## Repository layout
@@ -94,16 +94,19 @@ committed log before serving traffic.
 |   |   |-- client/           # sample gRPC client / smoke test
 |   |   |-- frontend/         # gRPC service that adapts to RMI
 |   |   `-- server/           # the auction logic (RMI remote object)
+|   |-- src/test/             # auction rules, and the front-end over gRPC and RMI
 |   |-- server.sh             # build and launch everything
 |   `-- Makefile              # `make clean` to stop processes and tidy up
 |
 |-- replicated-auction/       # Stage 2: fault-tolerant, replicated version
 |   |-- proto/
-|   `-- src/main/java/
-|       |-- client/           # sample gRPC client / smoke test
-|       |-- common/           # operation, result, and log-entry types shared by replicas
-|       |-- frontend/         # gRPC front-end + RMI admin + leader election
-|       `-- replica/          # the replica: state machine + replication protocol
+|   |-- src/main/java/
+|   |   |-- client/           # sample gRPC client / smoke test
+|   |   |-- common/           # operation, result, and log-entry types shared by replicas
+|   |   |-- frontend/         # gRPC front-end + RMI admin + leader election
+|   |   `-- replica/          # the replica: state machine + replication protocol
+|   |-- src/test/             # replication protocol and failover tests
+|   `-- server.sh             # build and launch everything
 |
 `-- rest-gateway/             # Spring Boot REST API in front of the gRPC front-end
     `-- src/
@@ -139,5 +142,6 @@ mvn exec:java@client
 
 This project was a chance to implement, end to end, the ideas behind systems that stay
 available under failure: remote procedure calls across process boundaries, an adapter
-between two different RPC technologies, total ordering of operations via a sequencer,
-majority-quorum replication, leader election, and state recovery for restarting nodes.
+between two different RPC technologies, a replicated log with a total order of operations,
+majority quorums, leader election with terms, exactly-once retries, and state recovery for
+restarting nodes.
